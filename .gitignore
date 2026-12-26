@@ -3,3 +3,6 @@ build/
 local.properties
 .idea/
 kobo-exporter/config
+
+# Personal dictionaries: add these in the app, never commit them
+/dicts/

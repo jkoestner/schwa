@@ -169,6 +169,58 @@ async function dictSuggest(text) {
   return out;
 }
 
+/* ---------- a dictionary the user added (Kobo dicthtml), read by the phone ---------- */
+const ask = async (fn, text) => {
+  if (!Native.dictName()) return null;
+  const r = await new Promise(done => { const id = String(++nextId); waiting[id] = done; Native[fn](id, text); });
+  return r.status === 200 ? JSON.parse(r.body) : null;
+};
+/** Turns one entry's HTML into the same shape as the offline dictionary. Only text is kept, never markup. */
+function customEntry(html) {
+  const name = (html.match(/<a name="([^"]*)"/) || [])[1] || '';
+  const body = new DOMParser().parseFromString(html.replace(/<a name="[^"]*"\s*\/?>(\s*<\/a>)?/, '').replace(/<var>[^]*$/, ''), 'text/html').body;
+  const title = body.querySelector('b'), tidy = n => n.textContent.replace(/\s+/g, ' ').trim(), m = [];
+  const walk = ol => { // a list inside a list belongs to the meaning before it
+    const out = [];
+    for (const c of ol.children) {
+      if (c.matches('ol,ul')) { if (out.length) out[out.length - 1].sub.push(...walk(c)); else out.push(...walk(c)); continue; }
+      const inner = [...c.children].filter(x => x.matches('ol,ul')), sub = inner.flatMap(walk);
+      inner.forEach(x => x.remove());
+      const t = tidy(c);
+      if (t) out.push({t, e: '', ex: [], sub}); else out.push(...sub);
+    }
+    return out;
+  };
+  for (const ol of [...body.querySelectorAll('ol,ul')].filter(x => !x.parentElement.closest('ol,ul'))) {
+    let b = ol.previousElementSibling;
+    while (b && !b.matches('b,ol,ul') && !b.contains(title)) b = b.previousElementSibling;
+    if (b && b !== title && b.contains(title)) b = [...b.querySelectorAll('b')].pop(); // the first heading shares a paragraph with the word
+    if (b === title) b = null;
+    const p = b && b.matches('b') ? tidy(b).toLowerCase() : '', d = walk(ol);
+    if (d.length) m.push({p, d});
+  }
+  const text = tidy(body), w = plain(name), ipas = [...text.slice(0, 300).matchAll(/(US: )?(\/[^\/\s]+\/)/g)];
+  if (!m.length && text) m.push({p: '', d: [{t: text.startsWith(w + ' ') ? text.slice(w.length + 1) : text, e: '', ex: [], sub: []}]});
+  return {w, m, ipa: ipas.length ? (ipas.find(x => x[1]) || ipas[0])[2] : ''};
+}
+async function customFind(word) {
+  const k = keyOf(word), r = k && await ask('dictFind', k);
+  if (!r) return null;
+  const minor = m => /^(symbol|synonym|usage note)/.test(m.p); // codes and notes go after the real meanings
+  const read = list => list.map(customEntry).filter(e => e.m.length), useful = list => list.some(e => e.m.some(m => !minor(m)));
+  const line = await dictLine(k), irregular = line && line[1][0] === '>';
+  let all = read(r.heads);
+  if (irregular || !useful(all)) { // ran > run, boxes > box: the base form can be in another part of the file
+    const base = await dictFind(word), more = base && base.k !== k ? read((await ask('dictFind', base.k) || {heads: []}).heads) : [];
+    if (useful(more)) all = more;
+  }
+  if (!useful(all)) { const other = read(r.variants).find(e => useful([e])); if (other) all = [other]; }
+  if (!all.length) return null;
+  const by = {};
+  for (const m of all.flatMap(e => e.m)) (by[m.p] = by[m.p] || {p: m.p, d: []}).d.push(...m.d);
+  return {w: (all.find(e => e.w === word) || all[0]).w, ipa: (all.find(e => e.ipa) || {ipa: ''}).ipa, m: Object.values(by).sort((a, b) => minor(a) - minor(b))};
+}
+
 /* ---------- example sentences ---------- */
 /** Matches the word and its usual endings inside a sentence. */
 function wordPattern(word) {
@@ -202,8 +254,8 @@ function examplesFor(w) {
 }
 
 async function definitionFor(w) {
-  const info = await lookUp(w.w), d = info && info.none ? await dictFind(w.w) : null;
-  return d ? {ipa: '', audio: '', m: d.m.map(m => ({p: m.p, d: m.d.slice(0, 4).map(x => ({t: x.t, e: x.e}))}))} : info;
+  const own = await customFind(w.w), info = await lookUp(w.w), d = own || (info && info.none ? await dictFind(w.w) : null);
+  return d ? {ipa: info && info.ipa || d.ipa || '', audio: info && info.audio || '', m: d.m.map(m => ({p: m.p, d: m.d.slice(0, 4).map(x => ({t: x.t, e: x.e}))}))} : info;
 }
 async function sentencesFor(w) {
   const ex = await findSentences(w.w), d = ex && !ex.length ? await dictFind(w.w) : null;
@@ -333,13 +385,6 @@ function review(k, grade) {
 const gapText = n => n < 1 ? 'again soon' : n === 1 ? 'tomorrow' : n < 31 ? n + ' days' : Math.round(n / 30.4) + (Math.round(n / 30.4) === 1 ? ' month' : ' months');
 
 /* ---------- word details ---------- */
-const GRAMMAR = {
-  noun: 'Names a person, place, thing or idea. It can follow “the” or “a”.', verb: 'Says what someone does or what happens. It changes with time: walk, walked, walking.',
-  adjective: 'Describes a noun. It goes before the noun or after “is”: a quiet room, the room is quiet.', adverb: 'Describes a verb, an adjective or a whole sentence. Many end in -ly.',
-  pronoun: 'Stands in for a noun, such as she, it or they.', preposition: 'Links a noun to the rest of the sentence, such as in, on or under.',
-  conjunction: 'Joins words or parts of a sentence, such as and, but or because.', interjection: 'A short expression of feeling that stands alone, such as oh or wow.',
-  determiner: 'Comes before a noun to show which one or how many, such as this or every.', 'proper noun': 'The name of one particular person, place or thing. It takes a capital letter.',
-};
 function pron(w) {
   const list = ipasFor(w);
   return [list.length ? list.map(ipaKeys) : el('p', {className: 'soft'}, 'No pronunciation symbols found for this word.'),
@@ -348,13 +393,11 @@ function pron(w) {
 function meanings(w, brief) {
   const i = w.info, kids = [];
   if (w.note) kids.push(el('p', {className: 'pos'}, 'Your note'), el('p', {}, w.note));
-  if (!brief) kids.push(...sentences(examplesFor(w), w.w));
   if (!i) kids.push(el('p', {className: 'soft'}, 'The definition has not been downloaded yet. It needs an internet connection.'));
   else if (i.none) { if (!w.note) kids.push(el('p', {className: 'soft'}, 'No English definition found. You can write your own under Words.')); }
   else for (const m of brief ? i.m.slice(0, 2) : i.m) kids.push(el('p', {className: 'pos'}, m.p ? m.p[0].toUpperCase() + m.p.slice(1) : 'Meaning'),
-    !brief && GRAMMAR[m.p] ? el('p', {className: 'soft small'}, GRAMMAR[m.p]) : null,
     el('ol', {}, m.d.slice(0, brief ? 2 : 4).map(d => el('li', {}, d.t, d.e && !brief && !examplesFor(w).includes(d.e) ? el('span', {className: 'eg'}, '“' + d.e + '”') : null))));
-  if (brief) kids.push(...sentences(examplesFor(w).slice(0, 1), w.w));
+  kids.push(...sentences(examplesFor(w).slice(0, brief ? 1 : 2), w.w));
   if (w.book) kids.push(el('p', {className: 'soft'}, 'Saved from ' + w.book));
   return kids;
 }
@@ -452,7 +495,12 @@ SCREENS.dict = () => {
   const box = el('input', {type: 'search', value: dictText, placeholder: 'Look up a word', 'aria-label': 'Look up a word', autocapitalize: 'off', autocomplete: 'off', spellcheck: false, enterKeyHint: 'search'});
   const open = w => { if (keyOf(w)) go('entry', w.trim()); };
   const fill = async () => {
-    const asked = dictText, hits = await dictSuggest(asked);
+    const asked = dictText, own = asked.trim() ? await ask('dictSuggest', asked.trimStart()) : null;
+    let hits = await dictSuggest(asked);
+    if (own && own.length) {
+      const seen = new Set(own.map(keyOf)), order = w => w.toLowerCase();
+      hits = [...own, ...hits.filter(w => !seen.has(keyOf(w)))].sort((a, b) => order(a) < order(b) ? -1 : order(a) > order(b) ? 1 : 0).slice(0, 30);
+    }
     if (asked !== dictText) return; // they kept typing
     list.replaceChildren(...hits.map(w => el('li', {}, el('button', {type: 'button', on: () => open(w)}, el('b', {}, w), Object.hasOwn(db.words, keyOf(w)) ? el('span', {className: 'soft small'}, 'Saved') : ''))));
     list.hidden = !hits.length;
@@ -465,8 +513,8 @@ SCREENS.dict = () => {
 };
 async function loadEntry(word) {
   const e = entry = {word, busy: true}, redraw = () => { if (entry === e && screen.name === 'entry') draw(); };
-  const d = await dictFind(word);
-  if (d) Object.assign(e, {w: d.w, m: d.m, busy: false});
+  const own = await customFind(word), d = own || await dictFind(word);
+  if (d) Object.assign(e, {w: d.w, m: d.m, info: own && {ipa: own.ipa}, busy: false});
   else {
     const i = await lookUp(word);
     Object.assign(e, {w: word, m: i && i.m || [], info: i && i.m ? i : null, offline: !i, busy: false});
@@ -476,6 +524,18 @@ async function loadEntry(word) {
   e.ex = saved && saved.ex || (e.m.length ? await findSentences(e.w) : null);
   if (e.ex && e.ex.length) redraw();
 }
+function subList(sub) {
+  const li = d => el('li', {}, d.t, d.sub.length ? el('ul', {className: 'sub'}, d.sub.map(li)) : null);
+  const ul = el('ul', {className: 'sub'}, sub.slice(0, 3).map(li)), rest = sub.slice(3);
+  if (!rest.length) return ul;
+  const more = btn(`Show ${rest.length} more`, () => { ul.append(...rest.map(li)); more.remove(); }, 'link');
+  return [ul, more];
+}
+window.onDict = (state, error) => {
+  if (state === 'busy') return toast('Adding the dictionary…');
+  if (state === 'failed') return toast('Could not add that dictionary. ' + (error || ''));
+  entry = null; toast('Dictionary added.'); if (screen.name === 'setup' || screen.name === 'entry') draw(); fillDefinitions();
+};
 SCREENS.entry = word => {
   if (!entry || entry.word !== word) loadEntry(word);
   const e = entry, back = btn('‹ Dictionary', () => go('dict'), 'link');
@@ -485,13 +545,13 @@ SCREENS.entry = word => {
     e.offline ? btn('Try again', () => { entry = null; draw(); }, 'wide') : null, oxford(word)];
   return [back, el('p', {className: 'word'}, e.w), k !== keyOf(word) ? el('p', {className: 'soft'}, `“${word}” is a form of “${e.w}”.`) : null, pron(w),
     saved ? btn('Saved in your words', () => go('word', k), 'wide') : btn('Add to my words', () => { delete db.removed[k]; addWords([{text: e.w}]); toast('Added to your words.'); draw(); }, 'main wide'),
-    sentences(e.ex, e.w),
     e.m.map(m => {
-      const item = d => el('li', {}, d.t, d.e ? el('span', {className: 'eg'}, '“', sentence(d.e, e.w), '”') : null);
+      const item = d => el('li', {}, d.t, d.e ? el('span', {className: 'eg'}, '“', sentence(d.e, e.w), '”') : null,
+        d.sub && d.sub.length ? subList(d.sub) : null);
       const ol = el('ol', {}, m.d.slice(0, 5).map(item)), rest = m.d.slice(5);
       const more = rest.length ? btn(`Show ${rest.length} more`, () => { ol.append(...rest.map(item)); more.remove(); }, 'link') : null;
       return [el('p', {className: 'pos'}, m.p ? m.p[0].toUpperCase() + m.p.slice(1) : 'Meaning'), ol, more];
-    }), oxford(e.w)];
+    }), sentences(e.ex, e.w), oxford(e.w)];
 };
 
 SCREENS.sounds = () => [el('h1', {}, 'Sounds'), el('p', {}, 'Every symbol stands for one sound. Tap one to see how to make it and hear it in words.'),
@@ -514,6 +574,9 @@ SCREENS.setup = () => {
     el('label', {}, 'Share link', share), el('label', {}, 'Share password, if you set one', pass), go2,
     l ? el('p', {className: 'soft'}, new Date(l.at).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}) + ': ' + l.msg) : null,
     el('h2', {}, 'From a file'), el('p', {}, 'Open kobo-words.json, a text file with one word on each line, or KoboReader.sqlite.'), btn('Open a file', () => Native.openFile(), 'wide'),
+    el('h2', {}, 'Your own dictionary'), el('p', {}, Native.dictName() ? `Using ${Native.dictName()}. Words are looked up there first.` : 'Add a Kobo dictionary file, such as dicthtml-en-en.zip. Words are then looked up there first. Encrypted dictionaries from Kobo do not work.'),
+    btn(Native.dictName() ? 'Replace the dictionary' : 'Add a dictionary', () => Native.openDict(), 'wide'),
+    Native.dictName() ? btn('Remove the dictionary', () => { Native.dictRemove(); entry = null; draw(); toast('Dictionary removed.'); }, 'link danger') : null,
     el('h2', {}, 'Practice'), el('label', {}, 'New words each day', per),
     el('h2', {}, 'Backup'), el('p', {}, 'Saves your words and progress to a file. Your Nextcloud link is left out. Use “Open a file” to restore it.'),
     btn('Save a backup', () => Native.saveFile('schwa-backup-' + today() + '.json', JSON.stringify({schwaBackup: {words: db.words, removed: db.removed, day: db.day}})), 'wide'),

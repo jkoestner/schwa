@@ -16,6 +16,12 @@ Keep this repository private. `app/schwa.keystore` signs the app so updates inst
     cd kobo-exporter
     CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o kobowords .
 
+## Use your own dictionary
+
+Copy a Kobo dictionary (`dicthtml-*.zip`) to the phone, then choose **Setup > Add a dictionary**. It is looked up before the built-in one and stays on the phone. The entries must be plain or gzipped HTML, as in the dictionaries from reader.dict. Kobo's own encrypted ones are refused.
+
+The `dicts/` folder is ignored by git, so you can keep the files there.
+
 ## Data sources
 
 Offline dictionary: Open English WordNet 2024 (CC BY 4.0), based on Princeton WordNet. `tools/build_dictionary.py` makes the files in `app/src/main/assets/dict`. Example sentences: Tatoeba (CC BY 2.0 FR).

@@ -6,6 +6,7 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.speech.tts.TextToSpeech;
 import android.util.AtomicFile;
 import android.webkit.JavascriptInterface;
@@ -35,10 +36,11 @@ import java.util.concurrent.Executors;
 /** A thin shell: the screens live in assets/, and this class gives them the phone's abilities. */
 public class MainActivity extends Activity {
     private static final String HOST = "schwa.local";
-    private static final int OPEN = 1, SAVE = 2;
+    private static final int OPEN = 1, SAVE = 2, OPEN_DICT = 3;
     private static final int MAX_BYTES = 20 * 1024 * 1024;
 
     private final ExecutorService pool = Executors.newFixedThreadPool(3);
+    private CustomDictionary custom;
     private WebView web;
     private TextToSpeech tts;
     private volatile boolean ttsReady;
@@ -47,6 +49,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        // outside Android's backup, which a file this large would stop from working
+        custom = new CustomDictionary(new File(getNoBackupFilesDir(), "dict"));
         web = new WebView(this);
         web.setBackgroundColor(getColor(R.color.bg));
         web.getSettings().setJavaScriptEnabled(true);
@@ -126,6 +130,18 @@ public class MainActivity extends Activity {
         Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
         if (uri == null) return;
         String text = pendingSave;
+        if (request == OPEN_DICT) {
+            js("onDict", "busy");
+            pool.execute(() -> {
+                try {
+                    addDictionary(uri);
+                    js("onDict", "added");
+                } catch (Exception e) {
+                    js("onDict", "failed", String.valueOf(e.getMessage()));
+                }
+            });
+            return;
+        }
         pool.execute(() -> {
             try {
                 if (request == OPEN) {
@@ -140,6 +156,24 @@ public class MainActivity extends Activity {
                 js("onFile", null, String.valueOf(e.getMessage()));
             }
         });
+    }
+
+    private void addDictionary(Uri uri) throws IOException {
+        String name = "dictionary";
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) name = c.getString(0);
+        }
+        File copy = File.createTempFile("dict", ".tmp", getNoBackupFilesDir());
+        try {
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(copy)) {
+                byte[] b = new byte[65536];
+                for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
+            }
+            custom.install(copy, name);
+        } finally {
+            copy.delete();
+        }
     }
 
     /** Text files come back as they are. A Kobo database comes back as the exporter's JSON. */
@@ -250,6 +284,48 @@ public class MainActivity extends Activity {
                     if (c != null) c.disconnect();
                 }
             });
+        }
+
+        @JavascriptInterface
+        public String dictName() {
+            return custom.name();
+        }
+
+        @JavascriptInterface
+        public void dictRemove() {
+            custom.remove();
+        }
+
+        /** Looks in the added dictionary. Answers through onHttp with {heads: [html], variants: [html]}. */
+        @JavascriptInterface
+        public void dictFind(String id, String word) {
+            pool.execute(() -> {
+                try {
+                    CustomDictionary.Match m = custom.find(word);
+                    js("onHttp", id, "200", new JSONObject().put("heads", new JSONArray(m.heads))
+                            .put("variants", new JSONArray(m.variants)).toString());
+                } catch (Exception e) {
+                    js("onHttp", id, "0", String.valueOf(e.getMessage()));
+                }
+            });
+        }
+
+        /** Headwords in the added dictionary that start with the text, as a JSON list through onHttp. */
+        @JavascriptInterface
+        public void dictSuggest(String id, String text) {
+            pool.execute(() -> {
+                try {
+                    js("onHttp", id, "200", new JSONArray(custom.suggest(text, 30)).toString());
+                } catch (Exception e) {
+                    js("onHttp", id, "0", String.valueOf(e.getMessage()));
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openDict() {
+            runOnUiThread(() -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), OPEN_DICT));
         }
 
         @JavascriptInterface
