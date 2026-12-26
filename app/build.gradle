@@ -1,0 +1,26 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'app.schwa.words'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'app.schwa.words'
+        minSdk 26
+        targetSdk 34
+        versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
+        versionName '1.0'
+    }
+    // One fixed key, so a new build installs over the old one and keeps your progress.
+    signingConfigs {
+        debug {
+            storeFile file('schwa.keystore')
+            storePassword 'schwa-personal'
+            keyAlias 'schwa'
+            keyPassword 'schwa-personal'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
